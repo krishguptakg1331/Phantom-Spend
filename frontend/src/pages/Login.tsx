@@ -49,7 +49,7 @@ export default function Login({ setIsAuthenticated }: { setIsAuthenticated: (val
           </div>
           
           <h2 className="text-3xl font-bold text-center text-white mb-2 bg-gradient-to-r from-white to-gray-300 bg-clip-text text-transparent">Welcome Back</h2>
-          <p className="text-center text-gray-400 mb-8">Sign in to continue to AI Cost Detective</p>
+          <p className="text-center text-gray-400 mb-8">Sign in to continue to Phantom Spend</p>
           
           {error && (
             <div className="bg-red-500/10 border border-red-500/50 text-red-400 px-4 py-3 rounded-lg mb-6 flex items-center space-x-2">

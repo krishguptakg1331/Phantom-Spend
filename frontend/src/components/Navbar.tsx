@@ -1,5 +1,5 @@
 import { Link, useLocation } from 'react-router-dom';
-import { Activity, LogOut, LayoutDashboard, History as HistoryIcon } from 'lucide-react';
+import { Ghost, LogOut, LayoutDashboard, History as HistoryIcon } from 'lucide-react';
 
 interface NavbarProps {
   isAuthenticated: boolean;
@@ -17,9 +17,9 @@ export default function Navbar({ isAuthenticated, onLogout }: NavbarProps) {
         <div className="flex items-center justify-between h-16">
           <div className="flex items-center space-x-8">
             <Link to="/" className="flex items-center space-x-2 text-white">
-              <Activity className="h-6 w-6 text-indigo-400 drop-shadow-[0_0_8px_rgba(99,102,241,0.8)]" />
-              <span className="font-bold text-lg hidden sm:block bg-gradient-to-r from-white to-gray-300 bg-clip-text text-transparent">
-                AI Cost Detective
+              <Ghost className="h-6 w-6 text-purple-400 drop-shadow-[0_0_8px_rgba(168,85,247,0.8)]" />
+              <span className="font-bold text-lg hidden sm:block bg-gradient-to-r from-purple-300 to-indigo-300 bg-clip-text text-transparent">
+                Phantom Spend
               </span>
             </Link>
             

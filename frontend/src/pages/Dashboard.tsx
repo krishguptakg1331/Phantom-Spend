@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
-import { Play, AlertCircle, MapPin, Users } from 'lucide-react';
+import { Play, AlertCircle, MapPin, Users, Cloud } from 'lucide-react';
 import ProgressTracker from '../components/ProgressTracker';
 
 const API_BASE_URL = 'http://localhost:8000';
@@ -22,17 +22,20 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [analysisId, setAnalysisId] = useState<string | null>(null);
+  const [cloudPlatform, setCloudPlatform] = useState('AWS');
   
   const navigate = useNavigate();
 
   useEffect(() => {
     const fetchData = async () => {
+      setRegions([]);
+      setSelectedRegion('');
       try {
         const token = localStorage.getItem('token');
         const headers = { Authorization: `Bearer ${token}` };
 
         // Fetch Regions
-        const resRegions = await axios.get(`${API_BASE_URL}/api/regions`, { headers });
+        const resRegions = await axios.get(`${API_BASE_URL}/api/regions?provider=${cloudPlatform.toLowerCase()}`, { headers });
         const regionData = resRegions.data.regions || [];
         const regionStrings = regionData.map((r: any) => typeof r === 'string' ? r : r.region_name);
         setRegions(regionStrings);
@@ -59,16 +62,16 @@ export default function Dashboard() {
             setSelectedUser(defaultUser.id);
             if (defaultUser.latest_region && regionStrings.includes(defaultUser.latest_region)) {
               setSelectedRegion(defaultUser.latest_region);
-            } else if (regionStrings.includes('us-east-1')) {
-              setSelectedRegion('us-east-1');
+            } else if (regionStrings.length > 0) {
+              setSelectedRegion(regionStrings[0]);
             }
-          } else if (regionStrings.includes('us-east-1')) {
-             setSelectedRegion('us-east-1');
+          } else if (regionStrings.length > 0) {
+             setSelectedRegion(regionStrings[0]);
           }
         } catch (err) {
           console.warn("Could not fetch org users", err);
-          if (regionStrings.includes('us-east-1')) {
-            setSelectedRegion('us-east-1');
+          if (regionStrings.length > 0) {
+            setSelectedRegion(regionStrings[0]);
           }
         }
 
@@ -77,7 +80,7 @@ export default function Dashboard() {
       }
     };
     fetchData();
-  }, []);
+  }, [cloudPlatform]);
 
   const handleUserChange = (newUserId: string) => {
     setSelectedUser(newUserId);
@@ -92,7 +95,7 @@ export default function Dashboard() {
     
     setError('');
     setLoading(true);
-    // Generate a temporary ID for websocket tracking (backend will return the real one)
+    // Generate a temporary ID for websocket tracking
     const tempId = crypto.randomUUID();
     setAnalysisId(tempId);
 
@@ -101,15 +104,35 @@ export default function Dashboard() {
       
       const res = await axios.post(
         `${API_BASE_URL}/api/analyze`,
-        { region: selectedRegion, user_id: selectedUser },
+        { region: selectedRegion, user_id: selectedUser, provider: cloudPlatform.toLowerCase(), analysis_id: tempId },
         { headers: { Authorization: `Bearer ${token}` } }
       );
 
       // The backend has completed the analysis and returned the result
       navigate(`/report/${res.data.analysis_id || tempId}`, { state: { result: res.data } });
     } catch (err: any) {
-      setError(err.response?.data?.detail?.message || 'Analysis failed');
+      if (err.response?.data?.detail === "Analysis cancelled") {
+        setError("Analysis was stopped.");
+      } else {
+        setError(err.response?.data?.detail?.message || 'Analysis failed');
+      }
       setLoading(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    if (!analysisId) return;
+    try {
+      const token = localStorage.getItem('token');
+      await axios.post(
+        `${API_BASE_URL}/api/analyze/${analysisId}/cancel`,
+        {},
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      setError("Analysis stopped.");
+      setLoading(false);
+    } catch (err) {
+      console.error("Failed to cancel analysis", err);
     }
   };
 
@@ -122,7 +145,7 @@ export default function Dashboard() {
 
         <div className="relative z-10">
           <h1 className="text-4xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-white to-gray-400 mb-2">New Analysis</h1>
-          <p className="text-gray-300 mb-8 font-medium">Select an organization user and AWS Region to scan for cost optimization opportunities.</p>
+          <p className="text-gray-300 mb-8 font-medium">Select a cloud platform, organization user, and region to scan for cost optimization opportunities.</p>
 
           {error && (
             <div className="bg-red-500/10 border border-red-500/50 text-red-400 px-4 py-3 rounded-lg mb-6 flex items-start space-x-3 backdrop-blur-md">
@@ -131,7 +154,28 @@ export default function Dashboard() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+            <div className="glass-card rounded-xl p-6">
+              <label className="block text-sm font-semibold text-gray-200 mb-3">
+                Cloud Platform
+              </label>
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
+                  <Cloud className="h-5 w-5 text-blue-400" />
+                </div>
+                <select
+                  value={cloudPlatform}
+                  onChange={(e) => setCloudPlatform(e.target.value)}
+                  disabled={loading}
+                  className="glass-input block w-full pl-12 p-3 appearance-none rounded-lg font-medium text-black"
+                >
+                  <option value="AWS">AWS</option>
+                  <option value="Azure">Azure</option>
+                  <option value="GCP">GCP</option>
+                </select>
+              </div>
+            </div>
+
             <div className="glass-card rounded-xl p-6">
               <label className="block text-sm font-semibold text-gray-200 mb-3">
                 Target User (Organization)
@@ -161,7 +205,7 @@ export default function Dashboard() {
 
             <div className="glass-card rounded-xl p-6">
               <label className="block text-sm font-semibold text-gray-200 mb-3">
-                Target AWS Region
+                Target {cloudPlatform} Region
               </label>
               <div className="relative">
                 <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
@@ -187,7 +231,15 @@ export default function Dashboard() {
             </div>
           </div>
 
-          <div className="flex justify-end">
+          <div className="flex justify-end space-x-4">
+            {loading && (
+              <button
+                onClick={handleCancel}
+                className="flex items-center justify-center space-x-2 px-8 py-3.5 rounded-xl font-bold text-lg w-full md:w-auto bg-red-500/80 hover:bg-red-600 text-white shadow-lg shadow-red-500/30 transition-all"
+              >
+                <span>Stop Analysis</span>
+              </button>
+            )}
             <button
               onClick={handleAnalyze}
               disabled={loading || !selectedRegion || !selectedUser}

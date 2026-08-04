@@ -1,5 +1,5 @@
 ###############################################################################
-# Database Module — AI Cloud Cost Detective
+# Database Module — Phantom Spend
 #
 # Connects to AWS RDS PostgreSQL (provisioned via Terraform).
 # Manages tables: users, analyses
@@ -12,96 +12,113 @@ import asyncpg
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 
-load_dotenv()
+env_path = os.path.join(os.path.dirname(__file__), '../.env')
+load_dotenv(dotenv_path=env_path)
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://costdetective_admin:password@localhost:5432/costdetective"
-)
-
+AWS_DATABASE_URL = os.getenv("AWS_DATABASE_URL", "postgresql://costdetective_admin:costdetective123@localhost:5432/costdetective")
+GCP_DATABASE_URL = os.getenv("GCP_DATABASE_URL", "postgresql://costdetective_admin:costdetective123@localhost:5432/costdetective")
+AZURE_DATABASE_URL = os.getenv("AZURE_DATABASE_URL", "postgresql://costdetective_admin:costdetective123@localhost:5432/costdetective")
 
 class DatabaseError(Exception):
     """Raised when a database operation fails."""
     pass
 
+# ─── Connection Pools ───────────────────────────────────────────────────────
 
-# ─── Connection Pool ────────────────────────────────────────────────────────
+_pools = {
+    "aws": None,
+    "gcp": None,
+    "azure": None
+}
 
-_pool: asyncpg.Pool | None = None
+def _get_url_for_provider(provider: str) -> str:
+    p = provider.lower()
+    if p == "gcp": return GCP_DATABASE_URL
+    if p == "azure": return AZURE_DATABASE_URL
+    return AWS_DATABASE_URL
 
-
-async def get_pool() -> asyncpg.Pool:
-    """Get or create the database connection pool."""
-    global _pool
-    if _pool is None:
+async def get_pool(provider: str = "aws") -> asyncpg.Pool:
+    """Get or create the database connection pool for a specific provider."""
+    provider = provider.lower()
+    if provider not in _pools:
+        provider = "aws"
+        
+    if _pools[provider] is None:
         try:
-            _pool = await asyncpg.create_pool(
-                DATABASE_URL,
+            import ssl as _ssl
+            ssl_ctx = _ssl.create_default_context()
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = _ssl.CERT_NONE
+            
+            dsn = _get_url_for_provider(provider).split('?')[0]  # strip query params
+            _pools[provider] = await asyncpg.create_pool(
+                dsn,
                 min_size=2,
                 max_size=10,
                 command_timeout=30,
+                ssl=ssl_ctx,
             )
         except Exception as e:
-            raise DatabaseError(f"Failed to connect to database: {e}")
-    return _pool
-
+            raise DatabaseError(f"Failed to connect to {provider} database: {e}")
+    return _pools[provider]
 
 async def close_pool():
-    """Close the database connection pool."""
-    global _pool
-    if _pool:
-        await _pool.close()
-        _pool = None
+    """Close all database connection pools."""
+    for p in _pools:
+        if _pools[p]:
+            await _pools[p].close()
+            _pools[p] = None
 
 
 # ─── Table Creation ─────────────────────────────────────────────────────────
 
 async def init_db():
-    """Create tables if they don't exist. Called on app startup."""
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        # Enable UUID extension
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\";")
-
-        # Users table
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-                email VARCHAR(255) UNIQUE NOT NULL,
-                password_hash VARCHAR(255) NOT NULL,
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            );
-        """)
-
-        # Analyses table
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS analyses (
-                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-                user_id UUID REFERENCES users(id) ON DELETE CASCADE,
-                region VARCHAR(50) NOT NULL,
-                account_id VARCHAR(20),
-                resources_scanned INTEGER DEFAULT 0,
-                issues_found INTEGER DEFAULT 0,
-                estimated_savings NUMERIC(10, 2) DEFAULT 0.00,
-                analysis_result JSONB,
-                detection_result JSONB,
-                status VARCHAR(20) DEFAULT 'pending',
-                created_at TIMESTAMPTZ DEFAULT NOW()
-            );
-        """)
-
-        # Index for fast user history lookups
-        await conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_analyses_user_id
-            ON analyses(user_id, created_at DESC);
-        """)
+    """Create tables in all provider databases."""
+    for provider in ["aws", "gcp", "azure"]:
+        pool = await get_pool(provider)
+        async with pool.acquire() as conn:
+            # Enable UUID extension
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\";")
+    
+            # Users table
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                    email VARCHAR(255) UNIQUE NOT NULL,
+                    password_hash VARCHAR(255) NOT NULL,
+                    created_at TIMESTAMPTZ DEFAULT NOW()
+                );
+            """)
+    
+            # Analyses table
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS analyses (
+                    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                    user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+                    region VARCHAR(50) NOT NULL,
+                    account_id VARCHAR(100),
+                    resources_scanned INTEGER DEFAULT 0,
+                    issues_found INTEGER DEFAULT 0,
+                    estimated_savings NUMERIC(10, 2) DEFAULT 0.00,
+                    analysis_result JSONB,
+                    detection_result JSONB,
+                    status VARCHAR(20) DEFAULT 'pending',
+                    created_at TIMESTAMPTZ DEFAULT NOW()
+                );
+            """)
+    
+            # Index for fast user history lookups
+            await conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_analyses_user_id
+                ON analyses(user_id, created_at DESC);
+            """)
 
 
 # ─── User Operations ────────────────────────────────────────────────────────
 
+# For Auth, we use AWS (Primary) as the Global Identity Store
 async def create_user(email: str, password_hash: str) -> dict:
-    """Create a new user and return their record."""
-    pool = await get_pool()
+    pool = await get_pool("aws")
     try:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -118,10 +135,8 @@ async def create_user(email: str, password_hash: str) -> dict:
     except Exception as e:
         raise DatabaseError(f"Failed to create user: {e}")
 
-
 async def get_user_by_email(email: str) -> dict | None:
-    """Get a user by email."""
-    pool = await get_pool()
+    pool = await get_pool("aws")
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT id, email, password_hash, created_at FROM users WHERE email = $1",
@@ -129,10 +144,8 @@ async def get_user_by_email(email: str) -> dict | None:
         )
         return dict(row) if row else None
 
-
 async def get_user_by_id(user_id: str) -> dict | None:
-    """Get a user by ID."""
-    pool = await get_pool()
+    pool = await get_pool("aws")
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT id, email, created_at FROM users WHERE id = $1::uuid",
@@ -140,10 +153,8 @@ async def get_user_by_id(user_id: str) -> dict | None:
         )
         return dict(row) if row else None
 
-
 async def get_all_users() -> list[dict]:
-    """Get all users in the organization and their most recently used region."""
-    pool = await get_pool()
+    pool = await get_pool("aws")
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
             SELECT u.id, u.email, u.created_at,
@@ -160,9 +171,10 @@ async def create_analysis(
     user_id: str | None,
     region: str,
     account_id: str = "",
+    provider: str = "aws"
 ) -> str:
     """Create a new analysis record and return its ID."""
-    pool = await get_pool()
+    pool = await get_pool(provider)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
@@ -175,9 +187,9 @@ async def create_analysis(
         return str(row["id"])
 
 
-async def update_analysis_status(analysis_id: str, status: str):
+async def update_analysis_status(analysis_id: str, status: str, provider: str = "aws"):
     """Update the status of an analysis."""
-    pool = await get_pool()
+    pool = await get_pool(provider)
     async with pool.acquire() as conn:
         await conn.execute(
             "UPDATE analyses SET status = $1 WHERE id = $2::uuid",
@@ -193,9 +205,10 @@ async def save_analysis_result(
     analysis_result: dict,
     detection_result: dict,
     account_id: str = "",
+    provider: str = "aws"
 ):
     """Save the completed analysis results."""
-    pool = await get_pool()
+    pool = await get_pool(provider)
     async with pool.acquire() as conn:
         await conn.execute(
             """
@@ -219,9 +232,9 @@ async def save_analysis_result(
         )
 
 
-async def get_analysis_by_id(analysis_id: str) -> dict | None:
+async def get_analysis_by_id(analysis_id: str, provider: str = "aws") -> dict | None:
     """Get a single analysis by ID."""
-    pool = await get_pool()
+    pool = await get_pool(provider)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
@@ -243,9 +256,9 @@ async def get_analysis_by_id(analysis_id: str) -> dict | None:
         return result
 
 
-async def get_user_analyses(user_id: str, limit: int = 20) -> list[dict]:
+async def get_user_analyses(user_id: str, limit: int = 20, provider: str = "aws") -> list[dict]:
     """Get analysis history for a user, most recent first."""
-    pool = await get_pool()
+    pool = await get_pool(provider)
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """

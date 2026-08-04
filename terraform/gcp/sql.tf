@@ -7,7 +7,11 @@ resource "google_sql_database_instance" "postgres" {
     tier = "db-f1-micro"
     
     ip_configuration {
-      ipv4_enabled    = true
+      ipv4_enabled = true
+      authorized_networks {
+        name  = "all"
+        value = "0.0.0.0/0"
+      }
     }
   }
   
