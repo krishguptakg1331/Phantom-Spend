@@ -1,5 +1,5 @@
 ###############################################################################
-# FastAPI Backend — AI Cloud Cost Detective
+# FastAPI Backend — Phantom Spend
 #
 # Endpoints:
 #   - GET  /api/health                    → Health check
@@ -23,23 +23,23 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, EmailStr
 from dotenv import load_dotenv
 
-from aws_scanner import (
+load_dotenv()
+
+from services.aws.scanner import (
     list_regions,
     scan_all_resources,
     AWSCredentialsError,
     AWSRegionError,
     AWSScannerError,
 )
-from ai_analyzer import analyze_resources, AIAnalyzerError
-from cost_detector import detect_cost_flags
-from db import (
+from services.agent.multi_agent import analyze_resources, AIAnalyzerError
+from services.cost_detector import detect_cost_flags
+from core.db import (
     init_db, close_pool, create_analysis, update_analysis_status, 
     save_analysis_result, get_analysis_by_id, get_user_analyses,
     create_user, get_user_by_email
 )
-from auth import verify_password, get_password_hash, create_access_token, verify_access_token
-
-load_dotenv()
+from core.auth import verify_password, get_password_hash, create_access_token, verify_access_token
 
 
 # ─── WebSocket Progress Manager ─────────────────────────────────────────────
@@ -102,9 +102,9 @@ async def lifespan(app: FastAPI):
 # ─── App Setup ───────────────────────────────────────────────────────────────
 
 app = FastAPI(
-    title="AI Cloud Cost Detective",
-    description="AI-powered AWS cloud cost analysis tool",
-    version="1.0.0",
+    title="Phantom Spend",
+    description="AI-powered multi-cloud cost intelligence platform",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -132,9 +132,10 @@ class ScanRequest(BaseModel):
     region: str = Field(..., description="AWS region to scan", examples=["us-east-1"])
 
 class AnalyzeRequest(BaseModel):
-    region: str = Field(..., description="AWS region to analyze", examples=["us-east-1"])
+    region: str = Field(..., description="Region to analyze", examples=["us-east-1"])
     user_id: str | None = Field(None, description="User ID (for saving to history)")
-
+    provider: str = Field("aws", description="Cloud provider (aws or gcp)")
+    analysis_id: str | None = Field(None, description="Optional predetermined analysis ID")
 
 class AuthRequest(BaseModel):
     email: EmailStr
@@ -187,21 +188,28 @@ async def health_check():
 
 
 @app.get("/api/regions")
-async def get_regions(current_user_id: str = Depends(get_current_user)):
-    """List all available AWS regions."""
+async def get_regions(provider: str = Query("aws"), current_user_id: str = Depends(get_current_user)):
+    """List all available regions for the specified provider."""
     try:
+        if provider.lower() == "aws":
+            from services.aws.scanner import list_regions
+        elif provider.lower() == "azure":
+            from services.azure.scanner import list_regions
+        elif provider.lower() == "gcp":
+            from services.gcp.scanner import list_regions
+        else:
+            raise HTTPException(status_code=400, detail={"error": "unsupported_provider", "message": f"Provider {provider} not supported"})
+            
         regions = list_regions()
         return {"success": True, "regions": regions, "count": len(regions)}
-    except AWSCredentialsError as e:
-        raise HTTPException(status_code=401, detail={"error": "aws_credentials_error", "message": str(e)})
-    except AWSScannerError as e:
+    except Exception as e:
         raise HTTPException(status_code=500, detail={"error": "scanner_error", "message": str(e)})
 
 
 @app.get("/api/org-users")
 async def get_org_users(current_user_id: str = Depends(get_current_user)):
     """List all users in the organization for cross-user cost analysis."""
-    from db import get_all_users
+    from core.db import get_all_users
     try:
         users = await get_all_users()
         return {"success": True, "users": users}
@@ -252,6 +260,17 @@ async def detect_costs(request: ScanRequest):
     }
 
 
+active_analyses: dict[str, asyncio.Task] = {}
+
+@app.post("/api/analyze/{analysis_id}/cancel")
+async def cancel_analysis(analysis_id: str, current_user_id: str = Depends(get_current_user)):
+    """Cancel a running analysis."""
+    task = active_analyses.get(analysis_id)
+    if task and not task.done():
+        task.cancel()
+        return {"status": "cancelled"}
+    return {"status": "not_found"}
+
 @app.post("/api/analyze")
 async def analyze_cost(request: AnalyzeRequest, current_user_id: str = Depends(get_current_user)):
     """
@@ -260,136 +279,184 @@ async def analyze_cost(request: AnalyzeRequest, current_user_id: str = Depends(g
     Progress is streamed via WebSocket at /ws/progress/{analysis_id}.
     """
     # Create analysis record in DB
-    analysis_id = str(uuid.uuid4())
+    analysis_id = request.analysis_id or str(uuid.uuid4())
     try:
-        analysis_id = await create_analysis(
+        db_id = await create_analysis(
             user_id=request.user_id,
             region=request.region,
+            provider=request.provider
         )
+        if not request.analysis_id:
+            analysis_id = db_id
     except Exception:
         pass  # DB might not be available; continue without persistence
 
-    # Step 1: Scan resources
-    await progress_manager.send_progress(analysis_id, "scanning", 10, f"Scanning resources in {request.region}...")
-
-    try:
-        scan_result = scan_all_resources(region=request.region)
-    except AWSCredentialsError as e:
-        await progress_manager.send_progress(analysis_id, "error", 0, f"AWS credentials error: {e}")
-        raise HTTPException(status_code=401, detail={"error": "aws_credentials_error", "message": str(e)})
-    except (AWSRegionError, AWSScannerError) as e:
-        await progress_manager.send_progress(analysis_id, "error", 0, f"Scan error: {e}")
-        raise HTTPException(status_code=500, detail={"error": "scanner_error", "message": str(e)})
-
-    await progress_manager.send_progress(
-        analysis_id, "scanning", 40,
-        f"Found {scan_result['total_resources']} resources in {request.region}"
-    )
-
-    # Step 2: Rule-based cost detection
-    await progress_manager.send_progress(analysis_id, "detecting", 50, "Running cost detection rules...")
-    cost_flags = detect_cost_flags(scan_result)
-    total_savings = sum(f.get("estimated_monthly_savings", 0) for f in cost_flags)
-
-    await progress_manager.send_progress(
-        analysis_id, "detecting", 60,
-        f"Detected {len(cost_flags)} cost issues (est. ${total_savings:.2f}/month savings)"
-    )
-
-    # Step 3: AI analysis
-    await progress_manager.send_progress(analysis_id, "analyzing", 70, "Analyzing costs with AI...")
-    try:
-        await update_analysis_status(analysis_id, "analyzing")
-    except Exception:
-        pass
-
-    try:
-        analysis = await analyze_resources(scan_result, cost_flags=cost_flags)
-    except AIAnalyzerError as e:
-        await progress_manager.send_progress(analysis_id, "error", 70, f"AI analysis failed: {e}")
+    async def _run_analysis(aid: str):
+        # Step 1: Scan resources
+        await progress_manager.send_progress(aid, "scanning", 10, f"Starting {request.provider.upper()} scan...")
+        
         try:
-            await update_analysis_status(analysis_id, "partial")
-            await save_analysis_result(
-                analysis_id=analysis_id,
-                resources_scanned=scan_result["total_resources"],
-                issues_found=len(cost_flags),
-                estimated_savings=total_savings,
-                analysis_result={},
-                detection_result={"flags": cost_flags},
-                account_id=scan_result.get("account_id", ""),
-            )
+            # Determine scanner dynamically
+            if request.provider.lower() == "aws":
+                from services.aws.scanner import scan_all_resources as scan_func
+            elif request.provider.lower() == "azure":
+                from services.azure.scanner import scan_all_resources as scan_func
+            elif request.provider.lower() == "gcp":
+                from services.gcp.scanner import scan_all_resources as scan_func
+            else:
+                raise HTTPException(status_code=400, detail="Unsupported cloud provider")
+
+            scan_result = await asyncio.to_thread(scan_func, request.region)
+        except Exception as e:
+            await progress_manager.send_progress(aid, "error", 0, f"Scan failed: {e}")
+            raise HTTPException(status_code=500, detail={"error": "scanner_error", "message": str(e)})
+
+        await progress_manager.send_progress(
+            aid, "scanning", 40,
+            f"Found {scan_result['total_resources']} resources in {request.region}"
+        )
+
+        # Step 2: Rule-based cost detection
+        await progress_manager.send_progress(aid, "scanning", 100, "Scan complete")
+        await progress_manager.send_progress(aid, "detecting", 50, "Running cost detection rules...")
+        cost_flags = detect_cost_flags(scan_result)
+        total_savings = sum(f.get("estimated_monthly_savings", 0) for f in cost_flags)
+
+        await progress_manager.send_progress(
+            aid, "detecting", 60,
+            f"Detected {len(cost_flags)} cost issues (est. ${total_savings:.2f}/month savings)"
+        )
+
+        # Step 3: AI analysis
+        await progress_manager.send_progress(aid, "detecting", 100, "Cost detection complete")
+        await progress_manager.send_progress(aid, "analyzing", 70, "Analyzing costs with AI...")
+        try:
+            await update_analysis_status(aid, "analyzing", provider=request.provider)
         except Exception:
             pass
-        raise HTTPException(
-            status_code=500,
-            detail={
-                "error": "ai_analysis_error",
-                "message": str(e),
-                "analysis_id": analysis_id,
-                "detection": {
-                    "total_flags": len(cost_flags),
-                    "total_estimated_monthly_savings": round(total_savings, 2),
-                    "flags": cost_flags,
+
+        try:
+            analysis = await analyze_resources(scan_result, cost_flags=cost_flags)
+        except AIAnalyzerError as e:
+            await progress_manager.send_progress(aid, "error", 70, f"AI analysis failed: {e}")
+            try:
+                await update_analysis_status(aid, "partial", provider=request.provider)
+                await save_analysis_result(
+                    analysis_id=aid,
+                    resources_scanned=scan_result['total_resources'],
+                    issues_found=len(cost_flags),
+                    estimated_savings=float(total_savings),
+                    analysis_result={},
+                    detection_result={"flags": cost_flags, "total_flags": len(cost_flags)},
+                    provider=request.provider
+                )
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "ai_analysis_error",
+                    "message": str(e),
+                    "analysis_id": aid,
+                    "detection": {
+                        "total_flags": len(cost_flags),
+                        "total_estimated_monthly_savings": round(total_savings, 2),
+                        "flags": cost_flags,
+                    },
                 },
+            )
+
+        # Step 4: Save to database
+        await progress_manager.send_progress(aid, "analyzing", 100, "AI Analysis complete")
+        await progress_manager.send_progress(aid, "saving", 90, "Storing results in database...")
+        ai_issues = len(analysis.get("issues", []))
+        ai_savings = analysis.get("total_estimated_monthly_savings", 0)
+
+        try:
+            await save_analysis_result(
+                analysis_id=aid,
+                resources_scanned=scan_result['total_resources'],
+                issues_found=ai_issues,
+                estimated_savings=float(ai_savings),
+                analysis_result=analysis,
+                detection_result={"flags": cost_flags, "total_flags": len(cost_flags)},
+                provider=request.provider
+            )
+            await update_analysis_status(aid, "completed", provider=request.provider)
+        except Exception as e:
+            print(f"Failed to save to DB: {e}")
+            pass
+
+        await progress_manager.send_progress(aid, "saving", 100, "Save complete")
+        await progress_manager.send_progress(aid, "complete", 100, "Analysis complete!")
+        
+        return {
+            "success": True,
+            "analysis_id": aid,
+            "scan": {
+                "region": scan_result["region"],
+                "account_id": scan_result["account_id"],
+                "total_resources": scan_result["total_resources"],
+                "resource_summary": scan_result["resource_summary"],
+                "resources": scan_result.get("resources", []),
             },
-        )
+            "detection": {
+                "total_flags": len(cost_flags),
+                "total_estimated_monthly_savings": round(total_savings, 2),
+                "flags": cost_flags,
+            },
+            "ai_analysis": analysis
+        }
 
-    # Step 4: Save to database
-    await progress_manager.send_progress(analysis_id, "saving", 90, "Storing results in database...")
-    ai_issues = len(analysis.get("issues", []))
-    ai_savings = analysis.get("total_estimated_monthly_savings", 0)
-
+    # Wrap the logic in an async task so it can be canceled
+    task = asyncio.create_task(_run_analysis(analysis_id))
+    active_analyses[analysis_id] = task
     try:
-        await save_analysis_result(
-            analysis_id=analysis_id,
-            resources_scanned=scan_result["total_resources"],
-            issues_found=ai_issues,
-            estimated_savings=float(ai_savings),
-            analysis_result=analysis,
-            detection_result={"flags": cost_flags, "total_flags": len(cost_flags)},
-            account_id=scan_result.get("account_id", ""),
-        )
-    except Exception as e:
-        print(f"⚠️  Failed to save analysis to DB: {e}")
-
-    # Step 5: Done
-    await progress_manager.send_progress(analysis_id, "complete", 100, "Analysis complete!")
-
-    return {
-        "success": True,
-        "analysis_id": analysis_id,
-        "scan": {
-            "region": scan_result["region"],
-            "account_id": scan_result["account_id"],
-            "total_resources": scan_result["total_resources"],
-            "resource_summary": scan_result["resource_summary"],
-            "resources": scan_result["resources"],
-        },
-        "detection": {
-            "total_flags": len(cost_flags),
-            "total_estimated_monthly_savings": round(total_savings, 2),
-            "flags": cost_flags,
-        },
-        "analysis": analysis,
-    }
+        return await task
+    except asyncio.CancelledError:
+        await progress_manager.send_progress(analysis_id, "error", 100, "Analysis was stopped.")
+        raise HTTPException(status_code=400, detail="Analysis cancelled")
+    finally:
+        active_analyses.pop(analysis_id, None)
 
 
 # ─── History Endpoints ──────────────────────────────────────────────────────
 
 @app.get("/api/history")
 async def get_history(user_id: str = Depends(get_current_user)):
-    """Get past analyses for the authenticated user."""
+    """Get past analyses for the authenticated user across all cloud databases."""
     try:
-        analyses = await get_user_analyses(user_id)
+        from core.db import get_user_analyses
+        analyses = []
+        for provider in ["aws", "gcp", "azure"]:
+            try:
+                res = await get_user_analyses(user_id, provider=provider)
+                for r in res:
+                    r["provider"] = provider  # tag it so frontend knows which DB it came from
+                analyses.extend(res)
+            except Exception as e:
+                print(f"Failed to fetch {provider} history: {e}")
+                
+        analyses.sort(key=lambda x: x["created_at"], reverse=True)
         return {"success": True, "analyses": analyses, "count": len(analyses)}
     except Exception as e:
         raise HTTPException(status_code=500, detail={"error": "database_error", "message": str(e)})
 
 @app.get("/api/analysis/{analysis_id}")
 async def get_analysis(analysis_id: str, user_id: str = Depends(get_current_user)):
-    """Get a single analysis result by ID for the authenticated user."""
+    """Get a single analysis result by ID across all cloud databases."""
     try:
-        result = await get_analysis_by_id(analysis_id)
+        from core.db import get_analysis_by_id
+        result = None
+        for provider in ["aws", "gcp", "azure"]:
+            try:
+                result = await get_analysis_by_id(analysis_id, provider=provider)
+                if result:
+                    result["provider"] = provider
+                    break
+            except Exception:
+                pass
+                
         if not result:
             raise HTTPException(status_code=404, detail={"error": "not_found", "message": "Analysis not found"})
         if str(result["user_id"]) != str(user_id):

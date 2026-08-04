@@ -108,6 +108,18 @@ resource "aws_iam_policy" "cost_explorer_access" {
         Resource = "*"
       },
       {
+        Sid    = "ComputeOptimizerAccess"
+        Effect = "Allow"
+        Action = [
+          "compute-optimizer:GetEnrollmentStatus",
+          "compute-optimizer:GetEC2InstanceRecommendations",
+          "compute-optimizer:GetEBSVolumeRecommendations",
+          "compute-optimizer:GetAutoScalingGroupRecommendations",
+          "compute-optimizer:UpdateEnrollmentStatus"
+        ]
+        Resource = "*"
+      },
+      {
         Sid    = "ResourceDiscovery"
         Effect = "Allow"
         Action = [
@@ -125,6 +137,7 @@ resource "aws_iam_policy" "cost_explorer_access" {
           "eks:List*",
           "eks:Describe*",
           "cloudwatch:GetMetricData",
+          "cloudwatch:GetMetricStatistics",
           "cloudwatch:ListMetrics",
           "tag:GetResources",
           "tag:GetTagKeys",
@@ -167,4 +180,11 @@ resource "aws_iam_policy" "cost_explorer_access" {
 resource "aws_iam_role_policy_attachment" "cost_detective_app" {
   policy_arn = aws_iam_policy.cost_explorer_access.arn
   role       = aws_iam_role.cost_detective_app.name
+}
+
+# ─── Attach cost policy to the local dev IAM user ────────────────────────────
+
+resource "aws_iam_user_policy_attachment" "cost_detective_user" {
+  user       = "Krish-AI-Cloud-Cost-Detective"
+  policy_arn = aws_iam_policy.cost_explorer_access.arn
 }

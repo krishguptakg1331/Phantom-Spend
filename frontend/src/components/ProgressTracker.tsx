@@ -15,13 +15,13 @@ interface Step {
 }
 
 const INITIAL_STEPS: Step[] = [
-  { id: 'scanning', label: 'Scan AWS Resources', status: 'pending', message: 'Waiting to start...' },
+  { id: 'scanning', label: 'Scan Cloud Resources', status: 'pending', message: 'Waiting to start...' },
   { id: 'detecting', label: 'Run Rule-Based Detection', status: 'pending', message: 'Waiting...' },
   { id: 'analyzing', label: 'AI Cost Analysis', status: 'pending', message: 'Waiting...' },
   { id: 'saving', label: 'Save Results', status: 'pending', message: 'Waiting...' },
 ];
 
-export default function ProgressTracker({ analysisId, onComplete, onError }: ProgressTrackerProps) {
+export default function ProgressTracker({ analysisId, onComplete: _onComplete, onError }: ProgressTrackerProps) {
   const [steps, setSteps] = useState<Step[]>(INITIAL_STEPS);
   const wsRef = useRef<WebSocket | null>(null);
 

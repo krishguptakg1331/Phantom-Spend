@@ -1,5 +1,5 @@
 ###############################################################################
-# Auth Module — AI Cloud Cost Detective
+# Auth Module — Phantom Spend
 #
 # Handles password hashing and JWT token generation/validation.
 ###############################################################################

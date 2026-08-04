@@ -1,5 +1,5 @@
 ###############################################################################
-# AWS Resource Scanner — AI Cloud Cost Detective
+# AWS Resource Scanner — Phantom Spend
 #
 # Scans AWS resources using boto3 (replaces Azure CLI's `az resource list`).
 # Discovers EC2 instances, RDS databases, S3 buckets, Lambda functions,
@@ -411,7 +411,7 @@ def scan_all_resources(region: str) -> dict:
       - region: the scanned region
       - account_id: the AWS account ID
       - total_resources: total count of discovered resources
-      - resources: list of all discovered resources
+      - resources: list of all discovered resources (enriched with real cost data)
       - resource_summary: count by resource type
     """
     session = get_session(region=region)
@@ -446,6 +446,16 @@ def scan_all_resources(region: str) -> dict:
                 "error": str(e),
             })
 
+    # ── Enrich with real-time cost data (Cost Explorer + Compute Optimizer) ──
+    try:
+        from services.aws.cost_enricher import enrich_resources
+        all_resources = enrich_resources(all_resources, region)
+    except Exception as e:
+        scan_errors.append({
+            "scanner": "Cost Enricher",
+            "error": str(e),
+        })
+
     # Build summary by resource type
     resource_summary = {}
     for r in all_resources:
@@ -460,3 +470,4 @@ def scan_all_resources(region: str) -> dict:
         "resource_summary": resource_summary,
         "scan_errors": scan_errors,
     }
+

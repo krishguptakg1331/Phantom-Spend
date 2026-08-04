@@ -1,8 +1,8 @@
-# AI Cloud Cost Detective — AWS Terraform Infrastructure
+# 👻 Phantom Spend — Multi-Cloud Cost Intelligence Platform
 
 ## Architecture Overview
 
-This Terraform configuration provisions the complete AWS infrastructure for the AI Cloud Cost Detective application.
+This Terraform configuration provisions the complete multi-cloud infrastructure for the Phantom Spend platform.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐

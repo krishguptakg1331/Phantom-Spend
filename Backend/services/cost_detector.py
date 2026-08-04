@@ -1,5 +1,5 @@
 ###############################################################################
-# AWS Cost Detector — AI Cloud Cost Detective
+# AWS Cost Detector — Phantom Spend
 #
 # Rule-based cost issue detection for AWS resources.
 # Analyzes scanned resources and flags cost issues like:
